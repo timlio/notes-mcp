@@ -95,9 +95,9 @@ class NotesBackend:
             password = os.environ.get("NOTES_PASSWORD")
         if not password:
             raise NotesConnectionError(
-                "NOTES_PASSWORD is not set. As a Claude Code plugin: run /plugin, "
-                "open notes-mcp's configuration and fill in the Notes ID password. "
-                "Run by hand: copy .env.example to .env in the project root and set "
+                "NOTES_PASSWORD is not set. Installed as a plugin: fill in the "
+                "Notes ID password in notes-mcp's plugin settings. Run by hand: "
+                "copy .env.example to .env in the project root and set "
                 "NOTES_PASSWORD there."
             )
 

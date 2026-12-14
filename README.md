@@ -6,39 +6,54 @@ MCP access to a local HCL Notes Client, via backend `NotesSession` COM
 automation (no `NotesUIWorkspace` — driving the live client UI was found to
 be able to crash NLNOTES.exe, see plan doc).
 
-One process, spawned directly by your MCP client (Claude Desktop/Code,
-GitHub Copilot, ...) over stdio: it holds the COM session and speaks MCP in
+One process, spawned directly by your MCP client over stdio: it holds the COM session and speaks MCP in
 the same process. No separate server to start, no ports, no Docker — just a
 `command`/`args` pair like any other MCP server (e.g. `mcp-server-git`).
 
-## Install as a Claude Code plugin
+## Install as a plugin
 
-The easiest route on Claude Code. The plugin provisions a Python matching
-your Notes Client's bitness with [uv](https://docs.astral.sh/uv/) on its
-own (and installs a private copy of uv if you don't have one), so none of
-the manual setup below applies:
+The easiest route. The same repository is a plugin for both Claude Code and
+Antigravity. It provisions a Python matching your Notes Client's bitness
+with [uv](https://docs.astral.sh/uv/) on its own (and installs a private copy
+of uv if you don't have one), so none of the manual setup below applies.
+Install it in one host only: each installed copy signs in to Notes on its
+own.
+
+**Claude Code** - from the `timlio` marketplace:
 
 ```
 /plugin marketplace add timlio/marketplace
 /plugin install notes-mcp@timlio
 ```
 
-When asked, enter your Notes ID password. It is stored as a sensitive plugin
-setting, not in a file in this repo. The other settings, all changeable
-later under `/plugin`:
+**Antigravity (`agy`)** - from a clone of this repository:
+
+```
+git clone https://github.com/timlio/notes-mcp
+agy plugin install ./notes-mcp
+agy plugin enable notes-mcp
+```
+
+The plugin stays disabled until its settings are filled in; `enable` asks
+for them. `install` copies the plugin into Antigravity, so to update,
+`git pull` in the clone and run `agy plugin install ./notes-mcp` again.
+
+Settings (Claude Code asks at install; Antigravity at `enable`; both can
+change them later in the host's plugin settings):
 
 | Setting | Meaning |
 |---|---|
+| Notes ID password | required; kept in the host's plugin settings, never in a file in this repo |
 | Tool profile | `read` (default) / `design` / `write` / `all` - see the table under "Registering with your MCP client" |
-| Export folder | default folder for CSV, DXL and attachments; empty = `notes-exports/` under the current project |
+| Export folder (Claude Code only) | default folder for CSV, DXL and attachments; empty = `notes-exports/` under the current project |
 | Databases written without confirmation | see `NOTES_MCP_TRUSTED_DBS` under "Write" below |
 
 The first session after installing or updating takes a minute while the
 Python environment is prepared. The update check described below is off
-for the plugin: plugin updates come through `/plugin` instead.
+for plugins: they are updated through the host instead.
 
-The rest of this README up to "Tools" is for running it by hand, with
-Claude Desktop, GitHub Copilot or any other MCP client.
+The rest of this README up to "Tools" is for running it by hand, with any
+MCP client.
 
 ## Requirements
 
@@ -84,7 +99,7 @@ Without `NOTES_PASSWORD` set, the process fails fast with a clear error
 instead.
 
 **The password only ever lives on this machine.** Never put it into a
-Claude Desktop / GitHub Copilot MCP config file.
+MCP client's config file.
 
 ## Registering with your MCP client
 
@@ -420,8 +435,9 @@ yet - and say so - instead of hand-rolling a workaround for it.
 
 Nothing is ever updated for you. The notice carries the exact commands, and
 whether a full restart is needed is decided by comparing the two
-`pyproject.toml` dependency lists: unchanged means `git pull` plus a `/mcp`
-reconnect is enough, changed means Claude Code has to be closed first,
+`pyproject.toml` dependency lists: unchanged means `git pull` plus
+reconnecting the server in the MCP client is enough, changed means the
+MCP client has to be closed first,
 because pip cannot replace a package whose DLL the running server holds
 open.
 

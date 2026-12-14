@@ -1,7 +1,6 @@
 """notes-client-mcp: single-process MCP server.
 
-Spawned directly by the MCP client (Claude Desktop/Code, GitHub Copilot,
-...) over stdio. This one process does everything: holds the backend
+Spawned directly by the MCP client over stdio. This one process does everything: holds the backend
 NotesSession COM session (on a dedicated STA thread - see sta_worker.py)
 and speaks MCP stdio.
 
@@ -74,8 +73,8 @@ class ConfirmWrite(BaseModel):
 
 
 # The confirmation is a resolver-filled parameter rather than a ctx.elicit()
-# call in the tool body. Claude Code negotiates the >= 2026-07-28 protocol,
-# which forbids server-initiated requests: ctx.elicit() there fails with
+# call in the tool body. Clients that negotiate the >= 2026-07-28 protocol
+# forbid server-initiated requests: ctx.elicit() there fails with
 # "Cannot send 'elicitation/create': this transport context has no
 # back-channel". A Resolve(...) parameter lets the SDK pick the right
 # mechanism per protocol - an InputRequiredResult round-trip on the new one, a
@@ -958,7 +957,7 @@ def _labelled(name: str, fn):
 def main(profile: str | None = None) -> None:
     global server
 
-    profile = profile or os.environ.get("NOTES_MCP_PROFILE", "read")
+    profile = (profile or os.environ.get("NOTES_MCP_PROFILE") or "read").strip().lower()
 
     # MCPServer.instructions is a read-only property and the client only ever
     # reads it once, at initialize - so an update notice has to be in place

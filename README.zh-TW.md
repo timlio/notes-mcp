@@ -5,34 +5,47 @@
 透過 backend `NotesSession` COM 自動化，讓 MCP 存取本機的 HCL Notes Client（不使用
 `NotesUIWorkspace`——驅動畫面上已開啟的 client 曾經導致 NLNOTES.exe 崩潰，詳見 plan 文件）。
 
-單一 process，由你的 MCP client（Claude Desktop/Code、GitHub Copilot……）直接用 stdio 啟動：
+單一 process，由你的 MCP client 直接用 stdio 啟動：
 同一個 process 裡同時持有 COM session、也講 MCP。不需要另外啟動 server、不用管理 port、不需要
 Docker——就是像 `mcp-server-git` 那樣單純的 `command`/`args` 設定。
 
-## 以 Claude Code plugin 安裝
+## 以 plugin 安裝
 
-在 Claude Code 上最省事的方式。plugin 會自己用 [uv](https://docs.astral.sh/uv/) 準備一個跟
-Notes Client 位元數相符的 Python（沒有 uv 的話會另外裝一份只給這個 plugin 用），下面的手動設定
-都不需要：
+最省事的方式。同一個 repo 同時是 Claude Code 和 Antigravity 的 plugin。它會自己用
+[uv](https://docs.astral.sh/uv/) 準備一個跟 Notes Client 位元數相符的 Python（沒有 uv 的話會另外裝
+一份只給這個 plugin 用），下面的手動設定都不需要。只要裝在一個工具裡就好：每裝一份，就會各自登入一次 Notes。
+
+**Claude Code**：從 `timlio` marketplace 安裝
 
 ```
 /plugin marketplace add timlio/marketplace
 /plugin install notes-mcp@timlio
 ```
 
-安裝時會要你輸入 Notes ID 密碼，它存在 plugin 的敏感設定裡，不會寫進這個 repo 的任何檔案。
-其他設定之後都能在 `/plugin` 裡改：
+**Antigravity（`agy`）**：clone 這個 repo 後安裝
+
+```
+git clone https://github.com/timlio/notes-mcp
+agy plugin install ./notes-mcp
+agy plugin enable notes-mcp
+```
+
+設定填好之前 plugin 會維持停用，`enable` 時會詢問設定值。`install` 會把 plugin 複製一份到 Antigravity 裡，所以更新時要先在
+clone 的資料夾 `git pull`，再執行一次 `agy plugin install ./notes-mcp`。
+
+設定（Claude Code 在安裝時詢問，Antigravity 在 `enable` 時詢問；之後都能在各自的 plugin 設定裡改）：
 
 | 設定 | 說明 |
 |---|---|
+| Notes ID 密碼 | 必填；存在工具的 plugin 設定裡，不會寫進這個 repo 的任何檔案 |
 | 工具權限 | `read`（預設）/ `design` / `write` / `all`，見「註冊進你的 MCP client」的表格 |
-| 匯出資料夾 | 匯出 CSV、DXL、附件時預設放的資料夾；留空＝目前專案底下的 `notes-exports/` |
+| 匯出資料夾（僅 Claude Code） | 匯出 CSV、DXL、附件時預設放的資料夾；留空＝目前專案底下的 `notes-exports/` |
 | 免確認寫入的資料庫 | 見下方 Write 段落的 `NOTES_MCP_TRUSTED_DBS` |
 
 安裝或更新後的第一個 session 要花約一分鐘準備 Python 環境。下面說的更新檢查在 plugin 裡是關閉的，
-plugin 的更新改由 `/plugin` 處理。
+plugin 改由各自的工具更新。
 
-本文件從這裡到「Tools」之前，都是給手動執行（Claude Desktop、GitHub Copilot 或其他 MCP client）用的。
+本文件從這裡到「Tools」之前，都是給手動執行（任何 MCP client）用的。
 
 ## 需求
 
@@ -69,7 +82,7 @@ plugin 的更新改由 `/plugin` 處理。
 砍掉），所以不值得留著這段用不到的程式碼。沒設定 `NOTES_PASSWORD` 的話，process 會直接快速失敗，
 回報清楚的錯誤訊息。
 
-**密碼永遠只存在於這台機器上。**絕對不要把它放進 Claude Desktop / GitHub Copilot 的 MCP 設定檔裡。
+**密碼永遠只存在於這台機器上。**絕對不要把它放進 MCP client 的設定檔裡。
 
 ## 註冊進你的 MCP client
 
@@ -305,8 +318,8 @@ Server 啟動時會問 `origin` 有沒有更新的 `vX.Y.Z` tag。有的話，�
 手刻一個替代方案繞過去。
 
 不會替你更新任何東西。通知裡直接帶著指令，而「要不要完整重啟」是靠比對
-兩份 `pyproject.toml` 的依賴清單決定的：沒變就 `git pull` 加 `/mcp` 重連
-即可；有變就必須先完全關閉 Claude Code，因為跑著的 server 正 load 著
+兩份 `pyproject.toml` 的依賴清單決定的：沒變就 `git pull` 後在 MCP client 裡
+重新連線即可；有變就必須先完全關閉 MCP client，因為跑著的 server 正 load 著
 pywin32 的 DLL，Windows 會鎖檔讓 pip 裝不上去。
 
 怎麼做到又省又安全：

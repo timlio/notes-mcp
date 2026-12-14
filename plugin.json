@@ -1,0 +1,15 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "notes-mcp",
+  "displayName": "HCL Notes",
+  "description": "Work with your local HCL Notes Client over COM: mail, databases and views, design elements, and confirmed writes. Windows only; Python is provisioned automatically, you only enter your Notes ID password.",
+  "version": "1.3.0",
+  "author": {
+    "name": "InfernoPC",
+    "url": "https://github.com/InfernoPC"
+  },
+  "homepage": "https://github.com/timlio/notes-mcp",
+  "repository": "https://github.com/timlio/notes-mcp",
+  "license": "MIT",
+  "keywords": ["notes", "domino", "hcl-notes", "mcp", "com"]
+}
