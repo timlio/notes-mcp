@@ -1,0 +1,57 @@
+{
+  "name": "notes-mcp",
+  "description": "Work with your local HCL Notes Client from Claude Code over COM: mail, databases and views, design elements, and confirmed writes. Windows only; Python is provisioned automatically, you only enter your Notes ID password.",
+  "version": "1.3.0",
+  "author": {
+    "name": "InfernoPC",
+    "url": "https://github.com/InfernoPC"
+  },
+  "homepage": "https://github.com/timlio/notes-mcp",
+  "repository": "https://github.com/timlio/notes-mcp",
+  "license": "MIT",
+  "keywords": ["notes", "domino", "hcl-notes", "mcp", "com"],
+  "userConfig": {
+    "password": {
+      "type": "string",
+      "title": "Notes ID password",
+      "description": "The password of the Notes ID the Notes Client signs in with",
+      "sensitive": true,
+      "required": true
+    },
+    "profile": {
+      "type": "string",
+      "title": "Tool profile",
+      "description": "read = mail, documents and views; design = also forms, views, agents and other design elements; write = also create and update documents; all = everything",
+      "options": ["read", "design", "write", "all"],
+      "default": "read"
+    },
+    "export_dir": {
+      "type": "string",
+      "title": "Export folder (optional)",
+      "description": "Default folder for exported CSV, DXL and attachments; empty = notes-exports/ under the current project",
+      "default": ""
+    },
+    "trusted_dbs": {
+      "type": "string",
+      "title": "Databases written without confirmation (optional)",
+      "description": "Document writes to these databases skip the confirmation prompt. Format server!!path, several separated by semicolons, e.g. mail01/acme!!apps/inventory.nsf; mail01/acme!!apps/tasks.nsf. Covers creating and updating documents only; profile documents are always confirmed. Needs the write profile or higher",
+      "default": ""
+    }
+  },
+  "mcpServers": {
+    "notes": {
+      "type": "stdio",
+      "command": "cmd",
+      "args": ["/c", "${CLAUDE_PLUGIN_ROOT}\\scripts\\launch.cmd"],
+      "env": {
+        "NOTES_PLUGIN_ROOT": "${CLAUDE_PLUGIN_ROOT}",
+        "NOTES_PLUGIN_DATA": "${CLAUDE_PLUGIN_DATA}",
+        "NOTES_PASSWORD": "${user_config.password}",
+        "NOTES_MCP_PROFILE": "${user_config.profile}",
+        "NOTES_MCP_EXPORT_DIR": "${user_config.export_dir}",
+        "NOTES_MCP_TRUSTED_DBS": "${user_config.trusted_dbs}",
+        "NOTES_MCP_UPDATE_CHECK": "0"
+      }
+    }
+  }
+}

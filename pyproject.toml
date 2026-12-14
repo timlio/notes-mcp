@@ -1,13 +1,16 @@
 [project]
 name = "notes-client-mcp"
-version = "1.2.1"
+version = "1.3.0"
 description = "MCP access to a local HCL Notes Client via backend COM automation"
 requires-python = ">=3.10"
+license = { text = "MIT" }
 dependencies = [
     "mcp>=2.0",
     "pydantic>=2.0",
     "python-dotenv>=1.0",
     "pywin32; platform_system == 'Windows'",
+    # 49+ ships no 32-bit Windows wheel; on 32-bit Python it falls back to a source build and fails
+    "cryptography<49",
 ]
 
 [project.scripts]

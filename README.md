@@ -11,6 +11,35 @@ GitHub Copilot, ...) over stdio: it holds the COM session and speaks MCP in
 the same process. No separate server to start, no ports, no Docker — just a
 `command`/`args` pair like any other MCP server (e.g. `mcp-server-git`).
 
+## Install as a Claude Code plugin
+
+The easiest route on Claude Code. The plugin provisions a Python matching
+your Notes Client's bitness with [uv](https://docs.astral.sh/uv/) on its
+own (and installs a private copy of uv if you don't have one), so none of
+the manual setup below applies:
+
+```
+/plugin marketplace add timlio/marketplace
+/plugin install notes-mcp@timlio
+```
+
+When asked, enter your Notes ID password. It is stored as a sensitive plugin
+setting, not in a file in this repo. The other settings, all changeable
+later under `/plugin`:
+
+| Setting | Meaning |
+|---|---|
+| Tool profile | `read` (default) / `design` / `write` / `all` - see the table under "Registering with your MCP client" |
+| Export folder | default folder for CSV, DXL and attachments; empty = `notes-exports/` under the current project |
+| Databases written without confirmation | see `NOTES_MCP_TRUSTED_DBS` under "Write" below |
+
+The first session after installing or updating takes a minute while the
+Python environment is prepared. The update check described below is off
+for the plugin: plugin updates come through `/plugin` instead.
+
+The rest of this README up to "Tools" is for running it by hand, with
+Claude Desktop, GitHub Copilot or any other MCP client.
+
 ## Requirements
 
 - Windows, with HCL/IBM Notes Client installed and already configured (an
@@ -176,6 +205,19 @@ Read (`read` profile):
   (path returned, not the data itself) instead of returning them over MCP,
   so it isn't limited by tool-result size the way `search_view` is for a
   large view.
+- `list_profile_documents`, `read_profile_document` — profile documents
+  (the settings documents LotusScript reaches through `GetProfileDocument`)
+  have no UNID to give `read_document` and are never returned by
+  `search_database`. `list_profile_documents` lists a database's profiles
+  (all, or one profile name's copies - one per unique key, e.g. one per
+  user); `read_profile_document` reads one by profile name and optional
+  unique key, in `read_document`'s result shape. A per-user key can be
+  given abbreviated (`Jane Doe/Sales/Acme`); it is matched against the
+  stored canonical form. Neither ever creates a profile, which
+  `NotesDatabase.GetProfileDocument` does for a missing one, so it is never
+  called. Items that look like credentials (name containing `pw`, `passw`
+  or `secret`, or an encrypted item) are masked and listed in
+  `masked_items`; pass `reveal_secrets=True` to see them.
 - `find_document_by_key` — fast lookup by a view's sorted column(s) (uses
   the view index). Prefer this over `search_database` whenever the value
   you're looking up is a real column in an existing view.
@@ -268,7 +310,10 @@ Design (`design` profile, adds):
 
 Write (`write` profile, adds — **each asks for interactive confirmation via
 MCP elicitation before writing anything**, so the MCP client needs to support
-elicitation for these to work):
+elicitation for these to work). The confirmation is a resolver-filled tool
+parameter rather than a mid-call `ctx.elicit()`, so it works on both the
+older protocol and the 2026-07-28 one, which forbids server-initiated
+requests; the model cannot pre-fill it.
 Both `create_document`/`update_document` take `fields` as `{name: value}`
 with normal JSON types - `str`/`int`/`float`/`bool`/a list all marshal
 correctly into the right Notes item type on their own (confirmed by hand).
@@ -278,13 +323,25 @@ item on its own (it just stores as text), so an ISO-8601 string
 Notes date/time value instead - so don't use an ISO-date-shaped string for a
 field that's genuinely meant to hold that exact text.
 
-- `create_document(server_name, file_path, form, fields)` — any database.
+The reverse is refused: `read_document` shows a date/time item through
+`.Text`, in the client's locale (`2026/10/19 10:03:17`), so echoing that back
+would silently turn the item into text and break every view sorting on it.
+Writing a non-ISO string to an existing date/time item is an error instead
+(an empty string still clears it). `read_document`'s `item_types` lists every
+item that isn't plain text, so check it before writing a field back.
+
+- `create_document(server_name, file_path, form, fields,
+  compute_before_fields=True, compute_after_fields=True)` — any database.
   Runs `ComputeWithForm` before *and* after setting fields (so default-value
   formulas populate first, then anything depending on your field values
   recomputes), matching real LotusScript practice rather than a raw field
   write - confirmed by hand that a single `ComputeWithForm` after skips
-  fields the form only populates on creation.
-- `update_document(server_name, file_path, unid, fields)` — any database.
+  fields the form only populates on creation. Either compute can be turned
+  off; with both off only `Form` and your fields are written.
+- `update_document(server_name, file_path, unid, fields,
+  compute_with_form=True)` — any database. `compute_with_form=False` writes
+  only the named fields, e.g. when correcting a field the form maintains
+  itself, such as an edit-history log it would otherwise append to.
   Never overwrites a conflicting concurrent edit: confirmed by hand that the
   backend `Save()` call does **not** detect or refuse stale writes on its own
   (two independent in-memory copies of the same document both saved
@@ -297,6 +354,26 @@ field that's genuinely meant to hold that exact text.
   feature, off in most databases - only enforced when the target database
   actually has it turned on) and refuses with a clear error if someone else
   holds the lock.
+- `update_documents(server_name, file_path, updates, compute_with_form=True)`
+  and `create_documents(server_name, file_path, form, documents, ...)` — many
+  documents of one database behind **one** confirmation, instead of one per
+  document. `updates` is a list of `{"unid": ..., "fields": {...}}`;
+  `documents` a list of field dicts. Each document is written exactly as the
+  single-document tool would and saved on its own, so one failure doesn't
+  stop the rest; the result reports `total`/`succeeded`/`failed` per entry.
+  The confirmation shows the document count, which fields are set on how
+  many documents, and current -> new values for the first few.
+- `update_profile_document(server_name, file_path, profile_name, items,
+  unique_key=None)` — sets items on an existing profile document; refuses
+  if it doesn't exist. No `ComputeWithForm`: only the named items change.
+
+`NOTES_MCP_TRUSTED_DBS` lists databases whose **document** writes (create /
+update, single or batch) skip the confirmation: `server!!path` entries
+separated by `;`, `,` or newlines, e.g.
+`mail01/acme!!apps/inventory.nsf; mail01/acme!!apps/tasks.nsf`. Canonical
+and abbreviated server names and either slash direction match. Profile
+documents are always confirmed, and there is deliberately no switch that
+turns confirmation off everywhere.
 
 There is no `send_mail` - it was removed as an unnecessary special case;
 sending mail isn't meaningfully different from other write operations this
@@ -424,3 +501,7 @@ Confirm it prints `connected as '...'`. Then register it with your MCP
 client (above) and ask it to call `get_mail_database_info`, then
 `search_view` against the result's `($Inbox)` view, and confirm the results
 match your mailbox.
+
+## License
+
+[MIT](LICENSE)

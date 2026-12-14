@@ -9,6 +9,31 @@
 同一個 process 裡同時持有 COM session、也講 MCP。不需要另外啟動 server、不用管理 port、不需要
 Docker——就是像 `mcp-server-git` 那樣單純的 `command`/`args` 設定。
 
+## 以 Claude Code plugin 安裝
+
+在 Claude Code 上最省事的方式。plugin 會自己用 [uv](https://docs.astral.sh/uv/) 準備一個跟
+Notes Client 位元數相符的 Python（沒有 uv 的話會另外裝一份只給這個 plugin 用），下面的手動設定
+都不需要：
+
+```
+/plugin marketplace add timlio/marketplace
+/plugin install notes-mcp@timlio
+```
+
+安裝時會要你輸入 Notes ID 密碼，它存在 plugin 的敏感設定裡，不會寫進這個 repo 的任何檔案。
+其他設定之後都能在 `/plugin` 裡改：
+
+| 設定 | 說明 |
+|---|---|
+| 工具權限 | `read`（預設）/ `design` / `write` / `all`，見「註冊進你的 MCP client」的表格 |
+| 匯出資料夾 | 匯出 CSV、DXL、附件時預設放的資料夾；留空＝目前專案底下的 `notes-exports/` |
+| 免確認寫入的資料庫 | 見下方 Write 段落的 `NOTES_MCP_TRUSTED_DBS` |
+
+安裝或更新後的第一個 session 要花約一分鐘準備 Python 環境。下面說的更新檢查在 plugin 裡是關閉的，
+plugin 的更新改由 `/plugin` 處理。
+
+本文件從這裡到「Tools」之前，都是給手動執行（Claude Desktop、GitHub Copilot 或其他 MCP client）用的。
+
 ## 需求
 
 - Windows，已安裝並設定好 HCL/IBM Notes Client（ID 檔已就緒、`notes.ini` 可被解析）。
@@ -131,6 +156,14 @@ Read（`read` profile）：
   `limit`/`skip` 分頁、或用 `category` 縮小範圍的 view。
 - `export_view_csv`——直接把 view 的資料寫成本機 CSV 檔（回傳的是檔案路徑，不是資料本身），不像
   `search_view` 會受限於 MCP tool 回傳結果的大小上限，適合資料量大的 view。
+- `list_profile_documents`、`read_profile_document`——設定檔文件（LotusScript 用
+  `GetProfileDocument` 取得的那種）沒有 UNID 可以給 `read_document`，`search_database` 也永遠找不到。
+  `list_profile_documents` 列出資料庫的設定檔文件（全部，或某個名稱的各份——每個 unique key 一份，
+  例如每位使用者一份）；`read_profile_document` 用名稱和選填的 unique key 讀一份，回傳格式跟
+  `read_document` 相同。個人用的 key 可以用簡寫（`Jane Doe/Sales/Acme`），會跟儲存的完整格式比對。
+  兩者都不會建立設定檔文件；`NotesDatabase.GetProfileDocument` 遇到不存在的會直接建一份，所以完全
+  不呼叫它。看起來像帳密的欄位（名稱含 `pw`、`passw`、`secret`，或是加密欄位）會遮蔽並列在
+  `masked_items`，要看原值請傳 `reveal_secrets=True`。
 - `find_document_by_key`——用 view 排序過的欄位快速查找（走 view 索引）。只要你要查的值本來就是
   某個既有 view 的欄位，優先用這個，而不是 `search_database`。
 - `search_database`——用 Notes `@formula` 搜尋整個資料庫的所有文件，適合沒有合適 view 可用的情境。
@@ -195,7 +228,9 @@ Design（`design` profile，額外新增）：
   資料庫的 Designer 層級 ACL 權限。
 
 Write（`write` profile，額外新增——**每一個都會先透過 MCP elicitation 跳出互動確認才會真的寫入**，
-所以你的 MCP client 需要支援 elicitation 這些 tool 才能正常運作）：
+所以你的 MCP client 需要支援 elicitation 這些 tool 才能正常運作）。確認是由 SDK 填入的 tool 參數，
+不是在 tool 執行中途呼叫 `ctx.elicit()`，所以舊版協定和禁止 server 主動發請求的 2026-07-28 版協定
+都能用，模型也無法預先填好它。
 
 `create_document`/`update_document` 的 `fields` 參數是 `{名稱: 值}`，用一般 JSON 型別即可——
 `str`/`int`/`float`/`bool`/list 都能正確對應到正確的 Notes 欄位型別（已實測確認）。唯一的例外是
@@ -203,11 +238,19 @@ Write（`write` profile，額外新增——**每一個都會先透過 MCP elici
 （例如 `"2026-03-05"` 或完整日期時間）並轉成真正的 Notes 日期值——所以如果某個欄位本來就是要存
 「看起來像日期的純文字」，要注意這個自動轉換行為。
 
-- `create_document(server_name, file_path, form, fields)`——任何資料庫。設定欄位**前後**各呼叫
+反方向會被擋下：`read_document` 用 `.Text` 顯示日期時間欄位，格式跟著 client 的地區設定
+（`2026/10/19 10:03:17`），原樣寫回去會讓欄位悄悄變成文字，所有依它排序的 view 都會壞掉。所以對既有的
+日期時間欄位寫入非 ISO 格式的字串會直接報錯（空字串仍可用來清空）。`read_document` 的 `item_types`
+會列出所有不是純文字的欄位，寫回前先看一下。
+
+- `create_document(server_name, file_path, form, fields, compute_before_fields=True,
+  compute_after_fields=True)`——任何資料庫。設定欄位**前後**各呼叫
   一次 `ComputeWithForm`（先讓預設值公式跑完，再讓依賴你所設欄位值的公式重新計算），比照真實
   LotusScript 寫法，而不是單純寫欄位——已實測確認：只在設完欄位後呼叫一次，會漏掉表單只在「建立
-  當下」才會計算的欄位。
-- `update_document(server_name, file_path, unid, fields)`——任何資料庫。**絕不會覆蓋掉別人同時
+  當下」才會計算的欄位。兩次都可以各自關掉；兩個都關時只會寫入 `Form` 和你給的欄位。
+- `update_document(server_name, file_path, unid, fields, compute_with_form=True)`——任何資料庫。
+  `compute_with_form=False` 只寫入指定的欄位，例如修正表單自己維護的欄位（像是修改紀錄，表單一算
+  就會多記一筆）。**絕不會覆蓋掉別人同時
   做的修改**：已實測確認 backend 的 `Save()` 本身**不會**偵測或拒絕過期的寫入（兩個各自獨立、指向
   同一份文件的記憶體副本都能成功 `Save`，第二次會悄悄蓋掉第一次、沒有任何錯誤——那種保護是前端
   `NotesUIDocument` 才有的行為，這個 backend class 沒有），所以衝突偵測是手動做的（存檔前比對
@@ -215,6 +258,19 @@ Write（`write` profile，額外新增——**每一個都會先透過 MCP elici
   如果重試一次還是撞到衝突就會回報清楚的錯誤。也會檢查 Document Locking（資料庫層級的功能，大部分
   資料庫預設沒開——只有目標資料庫真的有開這個功能時才會生效），如果文件被別人鎖住會直接拒絕並回報
   清楚的錯誤。
+- `update_documents(server_name, file_path, updates, compute_with_form=True)`、
+  `create_documents(server_name, file_path, form, documents, ...)`——同一個資料庫的多份文件，只確認
+  **一次**，不用每份各確認一次。`updates` 是 `{"unid": ..., "fields": {...}}` 的清單，`documents` 是
+  欄位 dict 的清單。每份文件的寫法跟單筆 tool 完全相同，而且各自存檔，一份失敗不影響其他份；結果會列出
+  `total`／`succeeded`／`failed` 和每一筆的狀態。確認畫面會顯示文件數、各欄位要改幾份，以及前幾份的
+  「目前值 -> 新值」。
+- `update_profile_document(server_name, file_path, profile_name, items, unique_key=None)`——
+  修改既有的設定檔文件；不存在就拒絕。不跑 `ComputeWithForm`，只改指定的欄位。
+
+`NOTES_MCP_TRUSTED_DBS` 列出**文件**寫入（新增、修改，單筆或批次）不必確認的資料庫：格式
+`server!!path`，多筆用 `;`、`,` 或換行隔開，例如
+`mail01/acme!!apps/inventory.nsf; mail01/acme!!apps/tasks.nsf`。server 名稱的完整與簡寫格式、
+路徑的正反斜線都視為相同。設定檔文件一律要確認，也刻意不提供「全部都不確認」的開關。
 
 沒有 `send_mail`——已移除，因為它是不必要的特例；寄信跟這個工具其他沒有特別特殊化的寫入操作本質上
 沒有差別。
@@ -310,3 +366,7 @@ C:\path\to\python.exe -m notes_mcp.server
 ```
 確認它印出 `connected as '...'`。接著把它註冊進你的 MCP client（上面的步驟），請它先呼叫
 `get_mail_database_info`，再對結果裡的 `($Inbox)` view 呼叫 `search_view`，確認結果跟你的信箱相符。
+
+## 授權
+
+[MIT](LICENSE)

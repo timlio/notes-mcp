@@ -1,0 +1,8 @@
+name: Register to marketplace
+on:
+  push: { branches: [main], paths: ['.claude-plugin/plugin.json'] }
+  workflow_dispatch:
+jobs:
+  notify:
+    uses: timlio/marketplace/.github/workflows/notify.yml@main
+    secrets: inherit

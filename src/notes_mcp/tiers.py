@@ -20,6 +20,8 @@ TOOL_TAGS: dict[str, frozenset[str]] = {
     "export_view_csv": frozenset({"read"}),
     "find_document_by_key": frozenset({"read"}),
     "search_database": frozenset({"read"}),
+    "list_profile_documents": frozenset({"read"}),
+    "read_profile_document": frozenset({"read"}),
     "list_forms": frozenset({"design"}),
     "list_views": frozenset({"design"}),
     "list_view_categories": frozenset({"design"}),
@@ -33,6 +35,9 @@ TOOL_TAGS: dict[str, frozenset[str]] = {
     "export_design_dxl": frozenset({"design"}),
     "create_document": frozenset({"write"}),
     "update_document": frozenset({"write"}),
+    "update_documents": frozenset({"write"}),
+    "create_documents": frozenset({"write"}),
+    "update_profile_document": frozenset({"write"}),
 }
 
 PROFILES: dict[str, frozenset[str]] = {

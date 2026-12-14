@@ -95,9 +95,10 @@ class NotesBackend:
             password = os.environ.get("NOTES_PASSWORD")
         if not password:
             raise NotesConnectionError(
-                "NOTES_PASSWORD is not set. Copy .env.example to .env in the "
-                "project root and set NOTES_PASSWORD before running this "
-                "under an MCP client."
+                "NOTES_PASSWORD is not set. As a Claude Code plugin: run /plugin, "
+                "open notes-mcp's configuration and fill in the Notes ID password. "
+                "Run by hand: copy .env.example to .env in the project root and set "
+                "NOTES_PASSWORD there."
             )
 
         def _connect():
@@ -155,12 +156,16 @@ def open_database(session, server: str, file_path: str):
     NotesBackend.run() - `session` and the returned NotesDatabase are raw COM
     objects that are only safe to use on the STA thread that produced them.
     Never return them out of the run() closure; extract plain data instead."""
-    db = session.GetDatabase(server, file_path)
-    if db is None:
-        raise NotesConnectionError(f"Database not found: {server!r} {file_path!r}")
     try:
+        # GetDatabase itself raises (rather than returning None) when the ACL
+        # denies the current user, e.g. "使用者 ... 無法開啟資料庫 ...".
+        db = session.GetDatabase(server, file_path)
+        if db is None:
+            raise NotesConnectionError(f"Database not found: {server!r} {file_path!r}")
         if not db.IsOpen:
             db.Open()
+    except NotesConnectionError:
+        raise
     except Exception as exc:  # noqa: BLE001 - surface the real COM reason, not a bare failure
         raise NotesConnectionError(
             f"Could not open database (server={server!r}, file_path={file_path!r}): "
