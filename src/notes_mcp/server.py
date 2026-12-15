@@ -1,7 +1,6 @@
 """notes-client-mcp: single-process MCP server.
 
-Spawned directly by the MCP client (Claude Desktop/Code, GitHub Copilot,
-...) over stdio. This one process does everything: holds the backend
+Spawned directly by the MCP client over stdio. This one process does everything: holds the backend
 NotesSession COM session (on a dedicated STA thread - see sta_worker.py)
 and speaks MCP stdio.
 
@@ -15,19 +14,23 @@ console-script entry points in pyproject.toml (notes-client-mcp[-design|
 then the NOTES_MCP_PROFILE env var, then "read".
 
 Write tools ask for interactive confirmation via MCP elicitation before
-making any change - see ConfirmWrite/_confirm below.
+making any change - see ConfirmWrite and the _ask_* resolvers below. The
+batch tools ask once per call; document writes to a database listed in
+NOTES_MCP_TRUSTED_DBS skip the question (see _trusted_dbs).
 """
 
 from __future__ import annotations
 
 import functools
+import inspect
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from dotenv import load_dotenv
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.elicitation import ElicitationResult
+from mcp.server.mcpserver import Elicit, MCPServer, Resolve
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
@@ -54,7 +57,10 @@ _BASE_INSTRUCTIONS = (
     "design elements) via backend COM automation. Requires the HCL "
     "Notes Client to be installed and the user's ID file available on "
     "this machine. Write tools ask the user for interactive "
-    "confirmation before making any change."
+    "confirmation before making any change, except document writes to "
+    "databases the user listed as trusted (NOTES_MCP_TRUSTED_DBS). To write "
+    "many documents, use update_documents/create_documents (one "
+    "confirmation per call) rather than looping over the single-document tools."
 )
 
 server = MCPServer(name="notes-client-mcp", instructions=_BASE_INSTRUCTIONS)
@@ -66,9 +72,224 @@ class ConfirmWrite(BaseModel):
     confirm: bool = Field(description="true to proceed with this write, false to cancel")
 
 
-async def _confirm(ctx: Context, message: str) -> bool:
-    result = await ctx.elicit(message=message, schema=ConfirmWrite)
-    return result.action == "accept" and bool(result.data and result.data.confirm)
+# The confirmation is a resolver-filled parameter rather than a ctx.elicit()
+# call in the tool body. Clients that negotiate the >= 2026-07-28 protocol
+# forbid server-initiated requests: ctx.elicit() there fails with
+# "Cannot send 'elicitation/create': this transport context has no
+# back-channel". A Resolve(...) parameter lets the SDK pick the right
+# mechanism per protocol - an InputRequiredResult round-trip on the new one, a
+# mid-call elicitation request on the old one - and it is left out of the
+# tool's input schema, so the model cannot pre-fill it.
+
+
+def _accepted(confirmation: ElicitationResult[ConfirmWrite]) -> bool:
+    return confirmation.action == "accept" and bool(confirmation.data.confirm)
+
+
+def _preview(fields: dict[str, Any]) -> str:
+    return "\n".join(f"  {k} = {v}" for k, v in fields.items())
+
+
+# ---- databases that skip the confirmation ---------------------------------
+#
+# NOTES_MCP_TRUSTED_DBS (the plugin's `trusted_dbs` setting, or the env var when run by hand) lists databases
+# whose *document* writes - create/update, single or batch - go through without
+# asking: `server!!path` entries separated by newlines, ";" or ",". Profile
+# documents are always confirmed: they hold application-wide settings, which is
+# not what anyone means by "I'm bulk-editing this database". There is
+# deliberately no switch that turns confirmation off everywhere.
+
+_PREVIEW_DOCS = 5
+_PREVIEW_VALUE_CHARS = 60
+
+
+def _db_key(server_name: str, file_path: str) -> tuple[str, str]:
+    """Normalize a server!!path pair so the canonical and abbreviated forms of
+    a server name ("CN=Mail01/O=Acme" vs "mail01/acme") and either slash
+    direction in the path compare equal."""
+    server_parts = [p.split("=", 1)[-1].strip() for p in server_name.split("/") if p.strip()]
+    path = file_path.replace("\\", "/").strip().strip("/")
+    return "/".join(server_parts).casefold(), path.casefold()
+
+
+def _trusted_dbs() -> set[tuple[str, str]]:
+    raw = os.environ.get("NOTES_MCP_TRUSTED_DBS", "")
+    trusted = set()
+    for entry in raw.replace(";", "\n").replace(",", "\n").splitlines():
+        if "!!" in entry:
+            server_name, file_path = entry.strip().split("!!", 1)
+            trusted.add(_db_key(server_name, file_path))
+    return trusted
+
+
+def _is_trusted(server_name: str, file_path: str) -> bool:
+    return _db_key(server_name, file_path) in _trusted_dbs()
+
+
+# Returned by a resolver in place of an Elicit: the SDK treats any non-marker
+# return value as the accepted outcome, so the tool body sees an ordinary
+# accepted confirmation and nothing is sent to the client.
+_SKIP_CONFIRMATION = ConfirmWrite(confirm=True)
+
+
+def _clip(value: Any) -> str:
+    text = "(absent)" if value is None else repr(value) if isinstance(value, str) else str(value)
+    return text if len(text) <= _PREVIEW_VALUE_CHARS else text[: _PREVIEW_VALUE_CHARS - 1] + "…"
+
+
+def _field_counts(field_dicts: list[dict[str, Any]]) -> str:
+    counts: dict[str, int] = {}
+    for fields in field_dicts:
+        for name in fields:
+            counts[name] = counts.get(name, 0) + 1
+    return ", ".join(f"{name} ({n})" for name, n in counts.items())
+
+
+def _check_batch(check, items) -> None:
+    # A resolver runs before the tool body and outside _labelled, and the SDK
+    # only forwards a resolver's message when it is a ToolError.
+    try:
+        check(items)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def _ask_create(
+    server_name: str,
+    file_path: str,
+    form: str,
+    fields: dict[str, Any],
+    compute_before_fields: bool = True,
+    compute_after_fields: bool = True,
+) -> Elicit[ConfirmWrite] | ConfirmWrite:
+    if _is_trusted(server_name, file_path):
+        return _SKIP_CONFIRMATION
+    skipped = [
+        label
+        for label, run in (
+            ("before", compute_before_fields),
+            ("after", compute_after_fields),
+        )
+        if not run
+    ]
+    compute_text = (
+        f"(without ComputeWithForm {' / '.join(skipped)} setting fields)\n" if skipped else ""
+    )
+    return Elicit(
+        f"Create a new '{form}' document in {server_name}!!{file_path}:\n{_preview(fields)}\n"
+        f"{compute_text}"
+        "This writes to the database and cannot be easily undone. Proceed?",
+        ConfirmWrite,
+    )
+
+
+def _ask_update(
+    server_name: str,
+    file_path: str,
+    unid: str,
+    fields: dict[str, Any],
+    compute_with_form: bool = True,
+) -> Elicit[ConfirmWrite] | ConfirmWrite:
+    if _is_trusted(server_name, file_path):
+        return _SKIP_CONFIRMATION
+    compute_text = "" if compute_with_form else "(without ComputeWithForm)\n"
+    return Elicit(
+        f"Update document {unid} in {server_name}!!{file_path}, setting:\n{_preview(fields)}\n"
+        f"{compute_text}"
+        "This overwrites existing field values and cannot be easily undone. Proceed?",
+        ConfirmWrite,
+    )
+
+
+def _ask_update_batch(
+    server_name: str,
+    file_path: str,
+    updates: list[dict[str, Any]],
+    compute_with_form: bool = True,
+) -> Elicit[ConfirmWrite] | ConfirmWrite:
+    _check_batch(write.check_updates, updates)
+    if _is_trusted(server_name, file_path):
+        return _SKIP_CONFIRMATION
+    shown = updates[:_PREVIEW_DOCS]
+    try:
+        before = write.current_values(backend, server_name, file_path, shown)
+    except (NotesConnectionError, NotesBusyError) as exc:
+        raise ToolError(str(exc)) from exc
+    lines = []
+    for entry, old in zip(shown, before):
+        if old is None:
+            lines.append(f"  {entry['unid']}: (no such document - this one will fail)")
+            continue
+        lines.append(f"  {entry['unid']}:")
+        lines += [
+            f"    {name}: {_clip(old[name])} -> {_clip(value)}" for name, value in entry["fields"].items()
+        ]
+    if len(updates) > len(shown):
+        lines.append(f"  ... and {len(updates) - len(shown)} more documents")
+    compute_text = "" if compute_with_form else "(without ComputeWithForm)\n"
+    return Elicit(
+        f"Update {len(updates)} documents in {server_name}!!{file_path}.\n"
+        f"Fields set (documents): {_field_counts([e['fields'] for e in updates])}\n"
+        f"{compute_text}"
+        f"First {len(shown)} (current -> new):\n" + "\n".join(lines) + "\n"
+        "Each document is saved on its own; one failing does not stop the rest. "
+        "This overwrites existing field values and cannot be easily undone. Proceed?",
+        ConfirmWrite,
+    )
+
+
+def _ask_create_batch(
+    server_name: str,
+    file_path: str,
+    form: str,
+    documents: list[dict[str, Any]],
+    compute_before_fields: bool = True,
+    compute_after_fields: bool = True,
+) -> Elicit[ConfirmWrite] | ConfirmWrite:
+    _check_batch(write.check_new_documents, documents)
+    if _is_trusted(server_name, file_path):
+        return _SKIP_CONFIRMATION
+    shown = documents[:_PREVIEW_DOCS]
+    lines = []
+    for i, fields in enumerate(shown):
+        lines.append(f"  [{i}]")
+        lines += [f"    {name} = {_clip(value)}" for name, value in fields.items()]
+    if len(documents) > len(shown):
+        lines.append(f"  ... and {len(documents) - len(shown)} more documents")
+    skipped = [
+        label
+        for label, run in (("before", compute_before_fields), ("after", compute_after_fields))
+        if not run
+    ]
+    compute_text = (
+        f"(without ComputeWithForm {' / '.join(skipped)} setting fields)\n" if skipped else ""
+    )
+    return Elicit(
+        f"Create {len(documents)} new '{form}' documents in {server_name}!!{file_path}.\n"
+        f"Fields set (documents): {_field_counts(documents)}\n"
+        f"{compute_text}"
+        f"First {len(shown)}:\n" + "\n".join(lines) + "\n"
+        "Each document is saved on its own; one failing does not stop the rest. "
+        "This writes to the database and cannot be easily undone. Proceed?",
+        ConfirmWrite,
+    )
+
+
+def _ask_update_profile(
+    server_name: str,
+    file_path: str,
+    profile_name: str,
+    items: dict[str, Any],
+    unique_key: str | None,
+) -> Elicit[ConfirmWrite]:
+    key_text = f" (unique_key {unique_key!r})" if unique_key else ""
+    return Elicit(
+        f"Update profile document '{profile_name}'{key_text} in {server_name}!!{file_path}, "
+        f"setting:\n{_preview(items)}\n"
+        "Profile documents hold application-wide settings. This overwrites existing "
+        "values and cannot be easily undone. Proceed?",
+        ConfirmWrite,
+    )
 
 
 # ---- read tools ----------------------------------------------------------
@@ -310,6 +531,48 @@ def search_database(
     )
 
 
+def list_profile_documents(
+    server_name: str,
+    file_path: str,
+    profile_name: str | None = None,
+) -> list[dict]:
+    """List a database's profile documents - the settings documents
+    LotusScript reaches through GetProfileDocument, which read_document has
+    no UNID for and search_database never returns. Omit profile_name to list
+    every profile in the database; pass it to list just that profile's
+    copies (one per unique key, e.g. one per user for a per-user profile).
+    Returns profile_name, unique_key ("" for the shared keyless one), unid,
+    form, created, last_modified and item_count - not the items; read those
+    with read_profile_document. Never creates a profile."""
+    return databases.list_profile_documents(backend, server_name, file_path, profile_name)
+
+
+def read_profile_document(
+    server_name: str,
+    file_path: str,
+    profile_name: str,
+    unique_key: str | None = None,
+    fields: list[str] | None = None,
+    reveal_secrets: bool = False,
+) -> dict:
+    """Read an existing profile document's items, by profile name and
+    (optional) unique key - same result shape as read_document, plus
+    profile_name/unique_key. Leave unique_key unset for the shared keyless
+    profile; call list_profile_documents if you don't know the names/keys.
+    `fields` works as in read_document (case-insensitive, unknown names in
+    "missing_fields"). Errors if the profile does not exist - this never
+    creates one, unlike LotusScript's GetProfileDocument.
+
+    Profiles routinely hold credentials, so the value of any non-empty item
+    whose name contains "pw", "passw" or "secret" (case-insensitive), or
+    that is encrypted, comes back as "********" and its name is listed in
+    "masked_items". Pass reveal_secrets=True only when the user actually
+    asked for those values."""
+    return databases.read_profile_document(
+        backend, server_name, file_path, profile_name, unique_key, fields, reveal_secrets
+    )
+
+
 # ---- design tools ---------------------------------------------------------
 
 
@@ -446,7 +709,7 @@ def export_design_dxl(
     exports run 100 KB - 2.3 MB, past what one tool result can carry, so
     writing to disk is usually what you want; a relative or omitted path
     lands under the export directory (NOTES_MCP_EXPORT_DIR, default
-    <cwd>/notes-exports).
+    <cwd>/exports).
 
     Prefer list_form_fields / list_design_actions / list_subform_refs when
     you want one specific formula. **Do not parse this output with regular
@@ -465,18 +728,28 @@ async def create_document(
     file_path: str,
     form: str,
     fields: dict[str, Any],
-    ctx: Context,
+    confirmation: Annotated[ElicitationResult[ConfirmWrite], Resolve(_ask_create)],
+    compute_before_fields: bool = True,
+    compute_after_fields: bool = True,
 ) -> dict:
-    """Create a new document. Asks for interactive confirmation before writing anything."""
-    preview = "\n".join(f"  {k} = {v}" for k, v in fields.items())
-    ok = await _confirm(
-        ctx,
-        f"Create a new '{form}' document in {server_name}!!{file_path}:\n{preview}\n"
-        "This writes to the database and cannot be easily undone. Proceed?",
-    )
-    if not ok:
+    """Create a new document. Asks for interactive confirmation before writing anything.
+
+    By default ComputeWithForm runs twice: compute_before_fields (right after
+    setting Form, so default-value formulas fill in) and compute_after_fields
+    (after the given fields, so formulas depending on them recompute). Each
+    can be turned off on its own; with both False only Form and the named
+    fields are written."""
+    if not _accepted(confirmation):
         return {"status": "cancelled"}
-    return write.create_document(backend, server_name, file_path, form, fields)
+    return write.create_document(
+        backend,
+        server_name,
+        file_path,
+        form,
+        fields,
+        compute_before_fields,
+        compute_after_fields,
+    )
 
 
 async def update_document(
@@ -484,19 +757,93 @@ async def update_document(
     file_path: str,
     unid: str,
     fields: dict[str, Any],
-    ctx: Context,
+    confirmation: Annotated[ElicitationResult[ConfirmWrite], Resolve(_ask_update)],
+    compute_with_form: bool = True,
 ) -> dict:
     """Update an existing document's fields by UniversalID. Asks for interactive
-    confirmation before writing anything."""
-    preview = "\n".join(f"  {k} = {v}" for k, v in fields.items())
-    ok = await _confirm(
-        ctx,
-        f"Update document {unid} in {server_name}!!{file_path}, setting:\n{preview}\n"
-        "This overwrites existing field values and cannot be easily undone. Proceed?",
-    )
-    if not ok:
+    confirmation before writing anything.
+
+    compute_with_form (default True) runs the form's formulas after setting
+    the fields, like a user saving it. Pass False to write only the named
+    fields - e.g. when correcting a field the form itself maintains, such as
+    an edit-history log the form would otherwise append this session to."""
+    if not _accepted(confirmation):
         return {"status": "cancelled"}
-    return write.update_document(backend, server_name, file_path, unid, fields)
+    return write.update_document(
+        backend, server_name, file_path, unid, fields, compute_with_form
+    )
+
+
+async def update_documents(
+    server_name: str,
+    file_path: str,
+    updates: list[dict[str, Any]],
+    confirmation: Annotated[ElicitationResult[ConfirmWrite], Resolve(_ask_update_batch)],
+    compute_with_form: bool = True,
+) -> dict:
+    """Update many documents of one database in a single call, behind one
+    confirmation. `updates` is a list of {"unid": ..., "fields": {...}}, each
+    applied exactly as update_document would (same value typing, date check,
+    lock and conflict handling); a UNID may appear only once.
+
+    The confirmation shows the database, document count, which fields are set
+    on how many documents, and current -> new values for the first few. Each
+    document is saved on its own: the result reports total/succeeded/failed/
+    skipped and a per-UNID status, and one document failing (missing,
+    locked, a date check) does not stop the others. Only a database-level
+    error (cannot open it, Notes busy) stops the batch; the rest are then
+    "skipped" - retry just those. Use this instead of calling update_document
+    in a loop."""
+    if not _accepted(confirmation):
+        return {"status": "cancelled"}
+    return write.update_documents(backend, server_name, file_path, updates, compute_with_form)
+
+
+async def create_documents(
+    server_name: str,
+    file_path: str,
+    form: str,
+    documents: list[dict[str, Any]],
+    confirmation: Annotated[ElicitationResult[ConfirmWrite], Resolve(_ask_create_batch)],
+    compute_before_fields: bool = True,
+    compute_after_fields: bool = True,
+) -> dict:
+    """Create many documents of one form in a single call, behind one
+    confirmation. `documents` is a list of field dicts, each created exactly
+    as create_document would. Results come back in input order with each
+    entry's `index` and new `unid`; one document failing does not stop the
+    others (see update_documents for the result shape)."""
+    if not _accepted(confirmation):
+        return {"status": "cancelled"}
+    return write.create_documents(
+        backend,
+        server_name,
+        file_path,
+        form,
+        documents,
+        compute_before_fields,
+        compute_after_fields,
+    )
+
+
+async def update_profile_document(
+    server_name: str,
+    file_path: str,
+    profile_name: str,
+    items: dict[str, Any],
+    confirmation: Annotated[ElicitationResult[ConfirmWrite], Resolve(_ask_update_profile)],
+    unique_key: str | None = None,
+) -> dict:
+    """Set items on an existing profile document (by profile name and
+    optional unique key; same value typing as update_document). Refuses if
+    that profile does not exist - it never creates one. Does not run
+    ComputeWithForm: only the named items change. Asks for interactive
+    confirmation before writing anything."""
+    if not _accepted(confirmation):
+        return {"status": "cancelled"}
+    return write.update_profile_document(
+        backend, server_name, file_path, profile_name, items, unique_key
+    )
 
 
 # ---- registration ----------------------------------------------------------
@@ -513,6 +860,8 @@ _TOOL_FUNCS: dict[str, object] = {
     "export_view_csv": export_view_csv,
     "find_document_by_key": find_document_by_key,
     "search_database": search_database,
+    "list_profile_documents": list_profile_documents,
+    "read_profile_document": read_profile_document,
     "list_forms": list_forms,
     "list_views": list_views,
     "list_view_categories": list_view_categories,
@@ -526,6 +875,9 @@ _TOOL_FUNCS: dict[str, object] = {
     "export_design_dxl": export_design_dxl,
     "create_document": create_document,
     "update_document": update_document,
+    "update_documents": update_documents,
+    "create_documents": create_documents,
+    "update_profile_document": update_profile_document,
 }
 
 
@@ -566,7 +918,28 @@ def _labelled(name: str, fn):
 
     functools.wraps matters: the MCP SDK derives the tool's name, signature and
     description from the callable, so an unwrapped closure would register every
-    tool as "wrapper" with no arguments."""
+    tool as "wrapper" with no arguments.
+
+    The write tools are coroutine functions, and the SDK decides whether to
+    await a tool by inspecting the registered callable - functools.wraps does
+    not carry that over. A plain wrapper therefore hands back the un-awaited
+    coroutine: no elicitation prompt, no write, and the client gets
+    "<coroutine object ...>" as if the call had succeeded. Coroutine tools get
+    an async wrapper so the SDK awaits them."""
+
+    if inspect.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def async_wrapper(*args, **kwargs):
+            token = current_operation.set(name)
+            try:
+                return await fn(*args, **kwargs)
+            except _ANTICIPATED as exc:
+                raise ToolError(str(exc)) from exc
+            finally:
+                current_operation.reset(token)
+
+        return async_wrapper
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
@@ -584,7 +957,7 @@ def _labelled(name: str, fn):
 def main(profile: str | None = None) -> None:
     global server
 
-    profile = profile or os.environ.get("NOTES_MCP_PROFILE", "read")
+    profile = (profile or os.environ.get("NOTES_MCP_PROFILE") or "read").strip().lower()
 
     # MCPServer.instructions is a read-only property and the client only ever
     # reads it once, at initialize - so an update notice has to be in place

@@ -21,10 +21,12 @@ _DXL_NS = "{http://www.lotus.com/dxl}"
 # NotesItem.Type values actually seen via COM on this Domino version (there is
 # no early-bound constants module available with the late-bound Dispatch this
 # project uses, so these are hardcoded from observation, not from a symbolic
-# constant). Only RICHTEXT (1) matters to the code below; the rest are here
-# so _document_to_dict's "type" field is at least readable instead of a bare
-# int for the common cases.
+# constant). RICHTEXT (1) drives media extraction, DATETIME (1024) the write
+# tools' date check; the names make _document_to_dict's "item_types" readable
+# instead of a bare int for the common cases.
 _ITEM_TYPE_RICHTEXT = 1
+_ITEM_TYPE_DATETIME = 1024
+_ITEM_TYPE_TEXT = 1280
 _ITEM_TYPE_NAMES = {
     1: "richtext",
     1024: "datetime",
@@ -33,6 +35,18 @@ _ITEM_TYPE_NAMES = {
     1076: "authors",
     1280: "text",
 }
+
+# Profile documents are where Notes applications keep their settings, and
+# that routinely includes credentials for whatever the application talks to
+# (seen in the wild: `HR_pw`, `FTP_pw`). A password *field* on a form
+# is purely a display property - the item it saves is ordinary text (type
+# 1280), so the stored item carries nothing to recognise it by. The item
+# name is the only signal that does not cost a form-design lookup, hence a
+# name heuristic. It deliberately errs towards masking: a false positive
+# costs a re-read with reveal_secrets=True, a false negative leaks a
+# password into a transcript.
+_SECRET_ITEM_NAME_RE = re.compile(r"pw|passw|secret", re.IGNORECASE)
+_MASKED = "********"
 
 
 def get_mail_database_info(backend: NotesBackend) -> dict:
@@ -138,7 +152,19 @@ def get_database_by_replica_id(
     return backend.run(_op)
 
 
-def _document_to_dict(doc, fields: list[str] | None = None) -> dict:
+def _is_secret_item(item, name: str) -> bool:
+    """Whether an item looks like it holds a credential - see
+    _SECRET_ITEM_NAME_RE. An encrypted item counts too: whoever encrypted it
+    did not mean it to be read in passing."""
+    if _SECRET_ITEM_NAME_RE.search(name):
+        return True
+    try:
+        return bool(item.IsEncrypted)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _document_to_dict(doc, fields: list[str] | None = None, mask_secrets: bool = False) -> dict:
     """One document as plain data. `fields` restricts "items" to the named
     items - see read_document for why that matters and what it costs.
 
@@ -147,11 +173,18 @@ def _document_to_dict(doc, fields: list[str] | None = None) -> dict:
     reported back in "missing_fields" rather than silently absent, because
     on a form you did not write, a typo and a genuinely empty field look
     exactly alike in the result.
+
+    `mask_secrets` replaces the value of every non-empty item that
+    _is_secret_item flags with _MASKED and lists those names in
+    "masked_items" (an empty one is left as-is, since "not set" is the
+    useful answer there and gives nothing away).
     """
     wanted = {f.casefold() for f in fields} if fields is not None else None
     found: set[str] = set()
     items = {}
+    item_types = {}
     rich_text_items = []
+    masked_items = []
     for item in doc.Items:
         name = item.Name
         if wanted is not None:
@@ -165,6 +198,8 @@ def _document_to_dict(doc, fields: list[str] | None = None) -> dict:
             item_type = None
         if item_type == _ITEM_TYPE_RICHTEXT:
             rich_text_items.append(name)
+        if item_type is not None and item_type != _ITEM_TYPE_TEXT:
+            item_types[name] = _ITEM_TYPE_NAMES.get(item_type, str(item_type))
         try:
             items[name] = item.Text if hasattr(item, "Text") else doc.GetItemValue(name)
         except Exception:  # noqa: BLE001 - some item types don't support .Text via COM
@@ -172,6 +207,9 @@ def _document_to_dict(doc, fields: list[str] | None = None) -> dict:
                 items[name] = list(doc.GetItemValue(name))
             except Exception:  # noqa: BLE001
                 items[name] = None
+        if mask_secrets and items[name] not in (None, "", [], [""]) and _is_secret_item(item, name):
+            items[name] = _MASKED
+            masked_items.append(name)
     result = {
         "unid": doc.UniversalID,
         "form": doc.GetItemValue("Form")[0] if doc.HasItem("Form") else None,
@@ -183,9 +221,16 @@ def _document_to_dict(doc, fields: list[str] | None = None) -> dict:
         # list is non-empty and you need the actual images/attachments, call
         # extract_document_media on this same document.
         "rich_text_items": rich_text_items,
+        # Every item that is not plain text, by type name. `.Text` renders a
+        # date/time item in the client's locale ("2026/10/19 10:03:17"), so
+        # in "items" it is indistinguishable from a text field - check here
+        # before writing one back (write it as an ISO-8601 string).
+        "item_types": item_types,
     }
     if fields is not None:
         result["missing_fields"] = [f for f in fields if f.casefold() not in found]
+    if mask_secrets:
+        result["masked_items"] = masked_items
     return result
 
 
@@ -467,6 +512,213 @@ def find_document_by_key(
             raise ValueError(f"No view named {view_name!r}")
         doc = view.GetDocumentByKey(key, exact)
         return _document_to_dict(doc, fields) if doc is not None else None
+
+    return backend.run(_op)
+
+
+# ---- profile documents ---------------------------------------------------
+#
+# A profile document is a note with no form-level identity a view or
+# db.Search will return, addressed instead by (profile name, unique key).
+# The obvious API for that - NotesDatabase.GetProfileDocument - *creates*
+# the profile in memory when it does not exist (IsNewNote=True, saved the
+# moment anything calls Save on it), so it is never called here. Everything
+# below finds profiles through GetProfileDocCollection, which only returns
+# profiles that already exist, and through a NotesNoteCollection with
+# SelectProfiles when no name is known yet.
+
+
+_PROFILE_NAME_RE = re.compile(r"^\$profile_(\d{3})(.*)$", re.IGNORECASE | re.DOTALL)
+
+
+def _lmbcs_len(ch: str) -> int:
+    """Approximate LMBCS byte length of one character: 1 for ASCII, 2 for
+    the rest of Latin-1, 3 for everything else (CJK included). Measured on
+    real $Name values - see _profile_identity."""
+    code = ord(ch)
+    return 1 if code < 0x80 else 2 if code < 0x100 else 3
+
+
+def _profile_identity(doc) -> tuple[str | None, str]:
+    """(profile name, unique key) of a profile document, key "" for the
+    shared keyless one. Both come back lowercased - that is how Notes
+    stores them, and both are matched case-insensitively.
+
+    Parsed from the $Name item ("$profile_" + 3-digit length + name + "_" +
+    key) rather than read off NotesDocument.NameOfProfile/.Key, which are
+    wrong over COM, measured on a real database: the length prefix counts
+    LMBCS *bytes*, the properties slice the Unicode string by it as if it
+    counted characters, so a CJK profile name came back as mojibake cut at
+    the wrong place. The Notes debugger's own "breakpoints_" profiles also
+    omit the "_" separator before the key, which .Key then loses the first
+    character of the key to ("n=jane doe/..." for "cn=jane doe/...").
+    Falls back to the properties only when $Name does not parse."""
+    try:
+        raw = doc.GetItemValue("$Name")[0] if doc.HasItem("$Name") else ""
+    except Exception:  # noqa: BLE001
+        raw = ""
+    m = _PROFILE_NAME_RE.match(raw or "")
+    if m:
+        budget = int(m.group(1))
+        rest = m.group(2)
+        used = 0
+        split = 0
+        while split < len(rest) and used < budget:
+            used += _lmbcs_len(rest[split])
+            split += 1
+        return rest[:split], rest[split:].removeprefix("_")
+    try:
+        name = doc.NameOfProfile or None
+    except Exception:  # noqa: BLE001
+        name = None
+    try:
+        key = doc.Key or ""
+    except Exception:  # noqa: BLE001
+        key = ""
+    return name, key
+
+
+def iter_profile_documents(db, profile_name: str | None = None):
+    """Yield the existing profile documents of `db` - every one sharing
+    `profile_name`, or every profile in the database when it is None. COM
+    objects: only use from inside a NotesBackend.run() closure.
+
+    Never creates anything: GetProfileDocCollection returns only profiles
+    already on disk, unlike GetProfileDocument. Listing *all* profiles goes
+    through a NotesNoteCollection with SelectProfiles, which selects profile
+    documents (data notes, not the design kind of the same name) and costs
+    one ID-table build, not a document walk.
+
+    A named lookup that GetProfileDocCollection answers with nothing falls
+    back to that full listing filtered on the parsed name: measured on a
+    real database, the Notes debugger's "breakpoints_" profiles show up in
+    the SelectProfiles listing but not under their own name in
+    GetProfileDocCollection, and a name list_profile_documents reported
+    should be readable by that same name."""
+    if profile_name is not None:
+        collection = db.GetProfileDocCollection(profile_name)
+        doc = collection.GetFirstDocument() if collection is not None else None
+        found = False
+        while doc is not None:
+            found = True
+            yield doc
+            doc = collection.GetNextDocument(doc)
+        if found:
+            return
+
+    wanted = profile_name.casefold() if profile_name is not None else None
+    nc = db.CreateNoteCollection(False)
+    nc.SelectProfiles = True
+    nc.BuildCollection()
+    note_id = nc.GetFirstNoteID()
+    while note_id:
+        doc = db.GetDocumentByID(note_id)
+        if doc is not None and (wanted is None or (_profile_identity(doc)[0] or "").casefold() == wanted):
+            yield doc
+        note_id = nc.GetNextNoteID(note_id)
+
+
+def _key_spellings(session, unique_key: str | None) -> set[str]:
+    """Casefolded forms of `unique_key` to match a stored key against. A
+    per-user profile is keyed by the user's canonical name
+    ("cn=jane doe/ou=sales/o=acme"), which nobody types - so an abbreviated
+    "Jane Doe/Sales/Acme" is accepted too, via NotesName.Canonical."""
+    key = unique_key or ""
+    spellings = {key.casefold()}
+    if "/" in key:
+        try:
+            spellings.add(session.CreateName(key).Canonical.casefold())
+        except Exception:  # noqa: BLE001 - not a name; match it verbatim
+            pass
+    return spellings
+
+
+def find_profile_document(session, db, profile_name: str, unique_key: str | None = None):
+    """The existing profile document named `profile_name` with `unique_key`
+    ("" or None for the shared keyless one), or None. Both are compared
+    case-insensitively. Never creates the profile - see
+    iter_profile_documents."""
+    wanted = _key_spellings(session, unique_key)
+    for doc in iter_profile_documents(db, profile_name):
+        if _profile_identity(doc)[1].casefold() in wanted:
+            return doc
+    return None
+
+
+def _missing_profile_error(db, profile_name: str, unique_key: str | None) -> ValueError:
+    keys = [_profile_identity(d)[1] for d in iter_profile_documents(db, profile_name)]
+    key_text = f" with unique_key {unique_key!r}" if unique_key else " without a unique_key"
+    if keys:
+        hint = f" Profiles named {profile_name!r} exist with unique_key: {keys}."
+    else:
+        hint = " Call list_profile_documents to see which profiles this database has."
+    return ValueError(f"No profile document named {profile_name!r}{key_text}.{hint}")
+
+
+def read_profile_document(
+    backend: NotesBackend,
+    server: str,
+    file_path: str,
+    profile_name: str,
+    unique_key: str | None = None,
+    fields: list[str] | None = None,
+    reveal_secrets: bool = False,
+) -> dict:
+    """Read one existing profile document's items - the same shape
+    read_document returns (items, rich_text_items, and missing_fields when
+    `fields` is given), plus profile_name/unique_key and "masked_items".
+
+    Profiles are invisible to read_document (no UNID to start from) and to
+    search_database (db.Search does not return them), which is why this
+    exists. Raises if the profile does not exist; never creates it.
+
+    Items that look like credentials are masked unless `reveal_secrets` is
+    True - see _SECRET_ITEM_NAME_RE for the rule and why it is a name
+    heuristic."""
+
+    def _op(session):
+        db = open_database(session, server, file_path)
+        doc = find_profile_document(session, db, profile_name, unique_key)
+        if doc is None:
+            raise _missing_profile_error(db, profile_name, unique_key)
+        result = _document_to_dict(doc, fields, mask_secrets=not reveal_secrets)
+        result.setdefault("masked_items", [])
+        name, key = _profile_identity(doc)
+        result["profile_name"] = name or profile_name
+        result["unique_key"] = key
+        return result
+
+    return backend.run(_op)
+
+
+def list_profile_documents(
+    backend: NotesBackend,
+    server: str,
+    file_path: str,
+    profile_name: str | None = None,
+) -> list[dict]:
+    """List a database's existing profile documents - every one, or only
+    those named `profile_name` - without their items: name, unique key,
+    UNID, last modified and item count. Use read_profile_document for the
+    values."""
+
+    def _op(session):
+        db = open_database(session, server, file_path)
+        out = []
+        for doc in iter_profile_documents(db, profile_name):
+            name, key = _profile_identity(doc)
+            out.append(
+                {
+                    "profile_name": name,
+                    "unique_key": key,
+                    "unid": doc.UniversalID,
+                    "form": doc.GetItemValue("Form")[0] if doc.HasItem("Form") else None,
+                    "created": str(doc.Created),
+                    "last_modified": str(doc.LastModified),
+                    "item_count": len(doc.Items or []),
+                }
+            )
+        return out
 
     return backend.run(_op)
 

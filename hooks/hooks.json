@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${CLAUDE_PLUGIN_ROOT}/scripts/setup.ps1\" -Root \"${CLAUDE_PLUGIN_ROOT}\" -Data \"${CLAUDE_PLUGIN_DATA}\"",
+            "timeout": 300
+          }
+        ]
+      }
+    ]
+  }
+}

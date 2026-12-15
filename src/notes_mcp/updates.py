@@ -303,7 +303,7 @@ def _notice(
     if deps_changed is False:
         body += [
             "Dependencies are unchanged, so no restart is needed - pull, then "
-            "reconnect this server with /mcp in Claude Code:",
+            "reconnect this server in the MCP client (e.g. /mcp):",
             f"    git -C {root} pull",
         ]
     else:
@@ -315,10 +315,10 @@ def _notice(
         body += [
             f"{reason} - a full restart is required, because pip cannot replace "
             "a package whose DLL this running process holds open:",
-            "    1. Quit Claude Code completely (this ends the server processes)",
+            "    1. Quit the MCP client completely (this ends the server processes)",
             f"    2. git -C {root} pull",
             f"    3. cd {root} && pip install -e .",
-            "    4. Start Claude Code again",
+            "    4. Start the MCP client again",
         ]
     body.append(
         "Raise this with the user only if a tool listed above fits the task at "

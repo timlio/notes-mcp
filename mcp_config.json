@@ -1,0 +1,32 @@
+{
+  "mcpServers": {
+    "notes": {
+      "command": "cmd",
+      "args": ["/c", "${PLUGIN_ROOT}\\scripts\\launch.cmd"],
+      "env": {
+        "NOTES_PLUGIN_DATA": "${PLUGIN_DATA}",
+        "NOTES_PASSWORD": "${NOTES_PASSWORD}",
+        "NOTES_MCP_PROFILE": "${NOTES_MCP_PROFILE}",
+        "NOTES_MCP_TRUSTED_DBS": "${NOTES_MCP_TRUSTED_DBS}",
+        "NOTES_MCP_UPDATE_CHECK": "0"
+      },
+      "variables": [
+        {
+          "name": "NOTES_PASSWORD",
+          "title": "Notes ID password",
+          "description": "The password of the Notes ID the Notes Client signs in with"
+        },
+        {
+          "name": "NOTES_MCP_PROFILE",
+          "title": "Tool profile",
+          "description": "One of read, design, write, all. read = mail, documents and views; design = also forms, views, agents and other design elements; write = also create and update documents; all = everything"
+        },
+        {
+          "name": "NOTES_MCP_TRUSTED_DBS",
+          "title": "Databases written without confirmation",
+          "description": "Document writes to these databases skip the confirmation prompt. Format server!!path, several separated by semicolons, e.g. mail01/acme!!apps/inventory.nsf. Leave empty for none"
+        }
+      ]
+    }
+  }
+}
