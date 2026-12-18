@@ -1,4 +1,6 @@
-# notes-client-mcp
+# notes-mcp
+
+*(formerly `notes-client-mcp`)*
 
 **Language:** English | [繁體中文](README.zh-TW.md)
 
@@ -17,7 +19,9 @@ Antigravity. It provisions a Python matching your Notes Client's bitness
 with [uv](https://docs.astral.sh/uv/) on its own (and installs a private copy
 of uv if you don't have one), so none of the manual setup below applies.
 Install it in one host only: each installed copy signs in to Notes on its
-own.
+own. If you previously registered this server manually in your MCP client
+config, remove the old manual entry when switching to the plugin so two
+servers do not start at once.
 
 **Claude Code** - from the `timlio` marketplace:
 

@@ -1,4 +1,6 @@
-# notes-client-mcp
+# notes-mcp
+
+*（原名 `notes-client-mcp`）*
 
 **Language:** [English](README.md) | 繁體中文
 
@@ -13,7 +15,8 @@ Docker——就是像 `mcp-server-git` 那樣單純的 `command`/`args` 設定�
 
 最省事的方式。同一個 repo 同時是 Claude Code 和 Antigravity 的 plugin。它會自己用
 [uv](https://docs.astral.sh/uv/) 準備一個跟 Notes Client 位元數相符的 Python（沒有 uv 的話會另外裝
-一份只給這個 plugin 用），下面的手動設定都不需要。只要裝在一個工具裡就好：每裝一份，就會各自登入一次 Notes。
+一份只給這個 plugin 用），下面的手動設定都不需要。只要裝在一個工具裡就好：每裝一份，就會各自登入一次 Notes。若原本有手動在 MCP
+client 設定檔註冊過這個 server，改裝 plugin 時記得移除舊的手動設定，避免同時啟動兩份。
 
 **Claude Code**：從 `timlio` marketplace 安裝
 
